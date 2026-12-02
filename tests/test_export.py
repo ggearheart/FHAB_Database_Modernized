@@ -131,3 +131,32 @@ def test_crosswalk_authoritative_geo_fill(conn):
     assert str(row["HUC12"]).strip() == "180500059999"
     assert row["Water_Body_Name"] == "Test Watershed"     # WBD subwatershed name fallback
     assert row["Water_Body_Type"] == "Lake/Pond"          # NHD FTYPE, derived + normalized
+
+
+def test_open_api_serializes_collection_time(conn):
+    """A sample with a collection time (now filled by the lab-report parsers) must not break the
+    JSON API — times are emitted as HH:MM:SS strings."""
+    from fhab.web import create_app
+    from tests.conftest import TEST_DSN
+    sid = conn.execute("INSERT INTO sample (sample_date, sample_time) VALUES ('2023-05-04', '11:00') "
+                       "RETURNING id").fetchone()["id"]
+    conn.execute("INSERT INTO result (result_id_unique, sample_id, data_type, measurement_value) "
+                 "VALUES ('t-1', %s, 'Laboratory', 1.5)", (sid,))
+    conn.commit()
+    app = create_app(dsn=TEST_DSN); app.config["TESTING"] = True
+    for slug in ("chemistry-results", "chemistry-crosswalk", "hab-results"):
+        r = app.test_client().get(f"/api/open/{slug}.json")
+        assert r.status_code == 200, slug
+    rec = next(x for x in app.test_client().get("/api/open/chemistry-results.json").get_json()["records"]
+               if x["ResultRowID"] == "t-1")
+    assert rec["CollectionTime"] == "11:00:00" and rec["SampleDate"] == "2023-05-04"
+
+
+def test_jsonify_handles_time_app_wide():
+    """Safety net: any JSON response with a time-of-day value serializes instead of a 500."""
+    from datetime import time
+    from fhab.web import create_app
+    from flask import jsonify
+    app = create_app(dsn="dbname=unused")
+    with app.test_request_context():
+        assert jsonify({"t": time(11, 5)}).get_json() == {"t": "11:05:00"}

@@ -82,13 +82,48 @@ _OPEN_TTL = 600  # seconds
 
 
 def _jsonable(v):
-    from datetime import date, datetime
+    from datetime import date, datetime, time, timedelta
     from decimal import Decimal
-    if isinstance(v, (date, datetime)):
+    if isinstance(v, (date, datetime, time)):   # time: sample CollectionTime -> "11:00:00"
         return v.isoformat()
+    if isinstance(v, timedelta):
+        return str(v)
     if isinstance(v, Decimal):
         return float(v)
     return v
+
+
+def _json_times(app) -> None:
+    """Let every jsonify() response carry time-of-day / interval values (e.g. a sample's
+    collection time) instead of raising a 500. Works on Flask 1.x (json_encoder) and 2.2+
+    (JSON provider)."""
+    from datetime import time, timedelta
+
+    def extra(o):
+        if isinstance(o, time):
+            return o.isoformat()
+        if isinstance(o, timedelta):
+            return str(o)
+        return None
+
+    try:
+        from flask.json.provider import DefaultJSONProvider
+    except ImportError:                                  # Flask < 2.2
+        from flask.json import JSONEncoder
+
+        class _Encoder(JSONEncoder):
+            def default(self, o):
+                v = extra(o)
+                return v if v is not None else super().default(o)
+        app.json_encoder = _Encoder
+        return
+
+    class _Provider(DefaultJSONProvider):
+        @staticmethod
+        def default(o):
+            v = extra(o)
+            return v if v is not None else DefaultJSONProvider.default(o)
+    app.json = _Provider(app)
 
 
 def _csv_text(headers, records) -> str:
@@ -175,6 +210,7 @@ def create_app(dsn: str | None = None) -> Flask:
         os.environ.get("SECRET_KEY") or os.environ.get("FHAB_SECRET") or "dev-secret-change-me"
     )
     app.config["DSN"] = dsn or DEFAULT_DSN
+    _json_times(app)
 
     # ---- connection per request ----
     def db():
