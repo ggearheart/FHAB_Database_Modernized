@@ -186,3 +186,7 @@ ALTER TABLE advisory ADD COLUMN IF NOT EXISTS source text;
 -- import creates) under one upload session, so the ingestion report can roll them up.
 ALTER TABLE lab_batch ADD COLUMN IF NOT EXISTS ingest_session text;
 CREATE INDEX IF NOT EXISTS lab_batch_session_idx ON lab_batch (ingest_session);
+
+-- Why an ingested folder did or didn't load: loaded | duplicate | unreadable | no_results_file
+-- (set by the folder ingest and by re-parse; NULL = not parsed since this was added).
+ALTER TABLE lab_batch ADD COLUMN IF NOT EXISTS parse_status text;

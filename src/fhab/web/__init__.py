@@ -24,7 +24,8 @@ from ..auth import (acting_as, approve_signup, authenticate, change_own_password
 from ..cases import (CASE_STATUSES, assign_report_to_case, create_case, update_case)
 from ..ceden import (load_ceden_output, load_chemistry_for_case, load_chemistry_for_event)
 from ..bendlab import (batch_file, batch_files, delete_batches, ingest_bend_folder,
-                       ingested_batches, ingestion_report, reparse_batches)
+                       ingest_summary_by_year, ingested_batches, ingestion_report,
+                       reparse_batches)
 from ..labmatch import (_candidates, auto_match, create_event_from_stage, link_stage_sample,
                         skip_stage_sample, stage_batch)
 from ..places import COUNTIES, similar_waterbodies, suggest_waterbodies
@@ -480,8 +481,11 @@ def create_app(dsn: str | None = None) -> Flask:
                    WHERE a.user_id = %s
                    ORDER BY a.bloom_report_id, a.at DESC
                ) t ORDER BY t.at DESC LIMIT 5""", (session["uid"],)).fetchall()
+        ingest = None
+        if STAFF_WRITER_ROLES & set(session.get("roles", [])):
+            ingest = ingest_summary_by_year(conn)
         return render_template("dashboard.html", regions=user_regions(conn, session["uid"]),
-                               recent=recent)
+                               recent=recent, ingest=ingest)
 
     @app.route("/reports/go")
     @login_required

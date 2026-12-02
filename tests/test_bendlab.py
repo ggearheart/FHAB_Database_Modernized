@@ -603,3 +603,75 @@ def test_bend_2025_one_sample_per_page_pdf():
         ("TESTLOC01", "6/23/2025", "13:26", "3.83", "1.00", "D")
     assert by[("TB2002", "mcyE gene")]["Result"] == "443"
     assert by[("TB2002", "Microcystins")]["ResQualCode"] == "ND"
+
+
+# --- dashboard: ingestion summary by year -------------------------------------------------
+
+def test_ingest_outcomes_recorded(conn, tmp_path):
+    """Each folder ingest records why it did or didn't load; an unreadable report PDF no longer
+    fails the upload (its files are still stored)."""
+    ok = tmp_path / "ok"; ok.mkdir()
+    (ok / "20230511_TEST_R5_Results.csv").write_bytes(REPORT_FIXTURE.read_bytes())
+    dup = tmp_path / "dup (2)"; dup.mkdir()
+    (dup / "20230511_TEST_R5_Results.csv").write_bytes(REPORT_FIXTURE.read_bytes())
+    bad = tmp_path / "bad"; bad.mkdir()
+    (bad / "Cyanobacteria_testing_results_20230206.pdf").write_bytes(b"%PDF-1.4 broken")
+    pics = tmp_path / "pics"; pics.mkdir()
+    (pics / "IMG_0109.JPG").write_bytes(b"\xff\xd8")
+    got = {k: ingest_bend_folder(conn, d) for k, d in
+           (("ok", ok), ("dup", dup), ("bad", bad), ("pics", pics))}
+    assert {k: v["status"] for k, v in got.items()} == {
+        "ok": "loaded", "dup": "duplicate", "bad": "unreadable", "pics": "no_results_file"}
+    assert got["bad"]["files"] == 1                        # stored despite the bad PDF
+
+
+def test_ingest_summary_by_year(conn):
+    from fhab.bendlab import ingest_summary_by_year
+    staff = conn.execute("INSERT INTO event (bloom_report_id) VALUES (8801) RETURNING bloom_report_id")
+    st = conn.execute("INSERT INTO station (station_code, geom) VALUES "
+                      "('S1', ST_SetSRID(ST_MakePoint(-121,38),4326)) RETURNING id").fetchone()["id"]
+    conn.execute("""INSERT INTO lab_batch (id, kind, source, status, parse_status) VALUES
+        (9501,'ingested','Loaded 2023','open','loaded'),
+        (9502,'ingested','Forward (2)','open','duplicate'),
+        (9503,'ingested','Henshaw HABs Update - March 6, 2023','open','unreadable'),
+        (9504,'ingested','Photos','open','no_results_file'),
+        (9505,'ingested','Old folder','open',NULL),
+        (9506,'staged','A CEDEN template','open',NULL)""")
+    conn.execute("""INSERT INTO lab_batch_file (batch_id, filename, data) VALUES
+        (9502,'20240601_X_Results.csv','x'), (9504,'IMG_1.JPG','x'),
+        (9505,'Cyanobacteria_testing_results_20220518.pdf','x')""")
+    for d, br, b in (("2023-05-01", 8801, 9501), ("2023-06-01", None, 9501), ("2024-07-01", None, None)):
+        sid = conn.execute("INSERT INTO sample (station_id, sample_date, bloom_report_id, lab_batch_id) "
+                           "VALUES (%s,%s,%s,%s) RETURNING id", (st, d, br, b)).fetchone()["id"]
+        for i in range(2):
+            conn.execute("INSERT INTO result (result_id_unique, sample_id) VALUES (%s,%s)", (f"y{sid}-{i}", sid))
+    conn.commit()
+    s = ingest_summary_by_year(conn)
+    by = {r["year"]: r for r in s["years"]}
+    assert [r["year"] for r in s["years"]][:3] == [2024, 2023, 2022]          # newest first
+    y23 = by[2023]
+    assert (y23["samples"], y23["results"], y23["geocoded"], y23["reconciled"]) == (2, 4, 2, 1)
+    assert (y23["folders"], y23["loaded"], y23["unreadable"]) == (2, 1, 1)      # year from the name
+    assert by[2024]["duplicate"] == 1 and by[2024]["samples"] == 1              # year from file name
+    assert by[2022]["unchecked"] == 1                                           # not re-checked yet
+    assert by[None]["no_results_file"] == 1                                     # no year anywhere
+    assert s["total"]["folders"] == 5                                           # staged batch excluded
+
+
+def test_dashboard_shows_ingest_summary(conn):
+    from fhab.auth import create_user, grant_role, set_password
+    from fhab.web import create_app
+    from tests.conftest import TEST_DSN
+    conn.execute("INSERT INTO lab_batch (id, kind, source, status, parse_status) "
+                 "VALUES (9601,'ingested','Pics 2023','open','no_results_file')")
+    sid = conn.execute("INSERT INTO sample (sample_date) VALUES ('2023-05-01') RETURNING id").fetchone()["id"]
+    conn.execute("INSERT INTO result (result_id_unique, sample_id) VALUES ('d1', %s)", (sid,))
+    staff = create_user(conn, "dash@wb.ca.gov"); set_password(conn, staff, "pw"); grant_role(conn, staff, "wb_staff")
+    pub = create_user(conn, "mgr@example.org"); set_password(conn, pub, "pw"); grant_role(conn, pub, "water_body_manager")
+    conn.commit()
+    app = create_app(dsn=TEST_DSN); app.config["TESTING"] = True
+    cl = app.test_client(); cl.post("/login", data={"email": "dash@wb.ca.gov", "password": "pw"})
+    html = cl.get("/").get_data(as_text=True)
+    assert "Lab data ingested — by year" in html and "1 no results file" in html and "year=2023" in html
+    cl2 = app.test_client(); cl2.post("/login", data={"email": "mgr@example.org", "password": "pw"})
+    assert "Lab data ingested" not in cl2.get("/").get_data(as_text=True)      # staff only

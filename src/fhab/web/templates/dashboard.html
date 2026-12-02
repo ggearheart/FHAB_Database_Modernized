@@ -21,6 +21,55 @@
   </form>
 </div>
 
+{% if ingest and ingest.years %}
+{% set t = ingest.total %}
+{% set notloaded = t.duplicate + t.unreadable + t.no_results_file + t.unchecked %}
+<div class="card">
+  <h1 style="font-size:1.05rem; margin-bottom:.2rem">Lab data ingested — by year</h1>
+  <p class="muted" style="margin:0 0 .7rem">
+    <strong style="color:var(--ink)">{{ '{:,}'.format(t.samples) }}</strong> samples ·
+    <strong style="color:var(--ink)">{{ '{:,}'.format(t.results) }}</strong> results ·
+    <strong style="color:var(--ink)">{{ '{:,}'.format(t.folders) }}</strong> folders ingested:
+    <span class="pill" style="background:#e3f4ea">✓ {{ '{:,}'.format(t.loaded) }} loaded</span>
+    {% if notloaded %}<span class="pill" style="background:#fff3d6">⚠ {{ '{:,}'.format(notloaded) }} not loaded</span>{% endif %}
+  </p>
+  <div style="overflow-x:auto">
+  <table style="font-size:.9rem">
+    <tr><th>Lab year</th><th style="text-align:right">Samples</th><th style="text-align:right">Results</th>
+        <th style="text-align:right">Geocoded</th><th style="text-align:right">Reconciled</th>
+        <th style="text-align:right">Folders loaded</th><th>Folders not loaded (why)</th></tr>
+    {% for r in ingest.years + [t] %}
+    {% set last = loop.last %}
+    {% set nl = r.duplicate + r.unreadable + r.no_results_file + r.unchecked %}
+    <tr{% if last %} style="font-weight:600; border-top:2px solid var(--line)"{% endif %}>
+      <td>{% if last %}{{ r.year }}{% elif r.year %}<a href="{{ url_for('lab_workboard', year=r.year) }}">{{ r.year }}</a>{% else %}<a href="{{ url_for('lab_workboard', year='none') }}">No date</a>{% endif %}</td>
+      <td style="text-align:right">{{ '{:,}'.format(r.samples) }}</td>
+      <td style="text-align:right">{{ '{:,}'.format(r.results) }}</td>
+      <td style="text-align:right">{% if r.samples %}{{ (100 * r.geocoded / r.samples)|round|int }}%{% else %}—{% endif %}</td>
+      <td style="text-align:right">{% if r.samples %}{{ (100 * r.reconciled / r.samples)|round|int }}%{% else %}—{% endif %}</td>
+      <td style="text-align:right">{{ r.loaded if r.folders else '—' }}</td>
+      <td>{% if nl %}<strong>{{ nl }}</strong> <span class="muted">—
+          {%- set parts = [] %}
+          {%- if r.duplicate %}{% set _ = parts.append(r.duplicate ~ ' duplicate') %}{% endif %}
+          {%- if r.unreadable %}{% set _ = parts.append(r.unreadable ~ ' unreadable') %}{% endif %}
+          {%- if r.no_results_file %}{% set _ = parts.append(r.no_results_file ~ ' no results file') %}{% endif %}
+          {%- if r.unchecked %}{% set _ = parts.append(r.unchecked ~ ' not re-checked') %}{% endif %}
+          {{ parts|join(' · ') }}</span>{% elif r.folders %}<span class="muted">none</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  <p class="muted" style="margin:.6rem 0 0; font-size:.8rem">Samples count every source (email folders,
+    CEDEN uploads, data.ca.gov). <em>Reconciled</em> = linked to a report/case or tagged routine.
+    A folder's year is its samples' year, or a year in its file names. <em>Duplicate</em> = a forwarded
+    copy of a report already loaded; <em>unreadable</em> = a results file or report PDF in a layout the
+    parser doesn't read (or a scan); <em>no results file</em> = photos / forms only.
+    {% if t.unchecked %}<em>Not re-checked</em> folders were ingested before outcomes were recorded —
+    select them and <strong>↻ Re-parse</strong> on the ingestion report to sort them.{% endif %}
+    · <a href="{{ url_for('lab_by_year') }}">Lab Data by Year</a> · <a href="{{ url_for('ingest_report') }}">Ingestion report</a></p>
+</div>
+{% endif %}
+
 <div class="card">
   <h1 style="font-size:1.05rem">Reports you've worked on</h1>
   <table>

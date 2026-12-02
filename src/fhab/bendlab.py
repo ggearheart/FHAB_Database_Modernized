@@ -838,8 +838,13 @@ def ingest_bend_folder(conn: psycopg.Connection, folder, *, source: str | None =
     data_file = sources[0] if sources else None
 
     max_before = conn.execute("SELECT COALESCE(max(id),0) AS m FROM sample").fetchone()["m"]
+    loaded, failed = 0, False
     for src in sources:
-        _load_results_file(conn, src)
+        try:
+            loaded += _load_results_file(conn, src)
+        except Exception:  # noqa: BLE001 — an unreadable report must not lose the folder's files
+            conn.rollback()
+            failed = True
 
     batch_id = conn.execute(
         """INSERT INTO lab_batch (filename, kind, source, region, status, uploaded_by, ingest_session)
@@ -851,11 +856,28 @@ def ingest_bend_folder(conn: psycopg.Connection, folder, *, source: str | None =
         conn.execute("UPDATE sample SET lab_batch_id=%s WHERE id > %s AND lab_batch_id IS NULL",
                      (batch_id, max_before))
         counts = _refresh_batch_counts(conn, batch_id)
+    status = _parse_status(counts["samples"], loaded, bool(sources), failed)
+    conn.execute("UPDATE lab_batch SET parse_status=%s WHERE id=%s", (status, batch_id))
 
     n_files = sum(1 for p in files if attach_batch_file(conn, batch_id, p, _categorize(p.name)))
     conn.commit()
     return {"batch_id": batch_id, "source": source, "region": region, "session": session_id,
-            **counts, "files": n_files}
+            **counts, "files": n_files, "status": status}
+
+
+# Why a folder did or didn't load (lab_batch.parse_status), set whenever it's parsed.
+PARSE_STATUS = {"loaded": "Loaded", "duplicate": "Duplicate copy",
+                "unreadable": "Unreadable results", "no_results_file": "No results file"}
+
+
+def _parse_status(samples: int, loaded_rows: int, has_sources: bool, failed: bool = False) -> str:
+    if samples:
+        return "loaded"
+    if has_sources and loaded_rows and not failed:
+        return "duplicate"          # parsed fine, but every sample is already loaded elsewhere
+    if has_sources or failed:
+        return "unreadable"         # a results file / report PDF the parser couldn't use
+    return "no_results_file"        # photos, CoCs, invoices only
 
 
 def _data_files(paths) -> list:
@@ -979,6 +1001,8 @@ def reparse_batches(conn, batch_ids, *, replace=False, user_id=None) -> dict:
         cands = {Path(f["filename"]).name: f for f in stored}
         sources = [cands[p.name] for p in _results_sources(cands)]
         if not sources:
+            conn.execute("UPDATE lab_batch SET parse_status='no_results_file' WHERE id=%s", (bid,))
+            conn.commit()
             skipped.append({"id": bid, "reason": "no results spreadsheet or lab-report PDF on file"})
             continue
         label = sources[0]["filename"] + (f" (+{len(sources) - 1} more)" if len(sources) > 1 else "")
@@ -995,6 +1019,8 @@ def reparse_batches(conn, batch_ids, *, replace=False, user_id=None) -> dict:
                     failed = f"could not parse {f['filename']}: " + str(exc).splitlines()[0][:120]
                     break
         if failed:
+            conn.execute("UPDATE lab_batch SET parse_status='unreadable' WHERE id=%s", (bid,))
+            conn.commit()
             skipped.append({"id": bid, "reason": failed})
             continue
         conn.execute("UPDATE sample SET lab_batch_id=%s WHERE id > %s AND lab_batch_id IS NULL",
@@ -1004,6 +1030,8 @@ def reparse_batches(conn, batch_ids, *, replace=False, user_id=None) -> dict:
         conn.execute("UPDATE lab_batch SET filename=coalesce(filename, %s) WHERE id=%s",
                      (sources[0]["filename"], bid))
         counts = _refresh_batch_counts(conn, bid)
+        conn.execute("UPDATE lab_batch SET parse_status=%s WHERE id=%s",
+                     (_parse_status(counts["samples"], loaded, True), bid))
         conn.commit()
         if counts["samples"]:
             parsed.append({"id": bid, **counts})
@@ -1075,6 +1103,66 @@ def delete_batches(conn, user_id, batch_ids, *, force_linked=False) -> dict:
         deleted_batches += 1
     conn.commit()
     return {"deleted_batches": deleted_batches, "deleted_samples": deleted_samples, "skipped": skipped}
+
+
+_YEAR_IN_NAME = re.compile(r"(?<!\d)(20[0-3]\d)(?:[01]\d[0-3]\d)?(?!\d)")   # 2023, 20230823
+
+
+def _year_hint(*texts) -> int | None:
+    """The year a folder's names point to ('…_20230823.pdf', 'Sierra Lakes 2023'), if any."""
+    from collections import Counter
+    years = Counter(int(m.group(1)) for t in texts for m in _YEAR_IN_NAME.finditer(t or ""))
+    return years.most_common(1)[0][0] if years else None
+
+
+def ingest_summary_by_year(conn) -> dict:
+    """Dashboard summary of all lab data ingested, by lab (sample) year.
+
+    Per year: samples and results in the system (every source — folders, CEDEN uploads,
+    data.ca.gov), how many are geocoded and reconciled (linked to a report/case or tagged
+    routine), and how folder ingests went — loaded vs. not loaded, with the reason. A folder's
+    year is its samples' year, else a year in its folder/file names. Folders parsed before
+    outcomes were recorded show as 'unchecked' until re-parsed."""
+    rows: dict = {}
+
+    def row(y):
+        return rows.setdefault(y, {"year": y, "samples": 0, "results": 0, "geocoded": 0,
+                                   "reconciled": 0, "folders": 0, "loaded": 0, "duplicate": 0,
+                                   "unreadable": 0, "no_results_file": 0, "unchecked": 0})
+    for r in conn.execute(
+            """SELECT extract(year FROM s.sample_date)::int AS year, count(*) AS samples,
+                      sum(nr.n) AS results,
+                      count(*) FILTER (WHERE st.geom IS NOT NULL) AS geocoded,
+                      count(*) FILTER (WHERE s.bloom_report_id IS NOT NULL OR s.case_id IS NOT NULL
+                                         OR s.sampling_type = 'routine') AS reconciled
+               FROM sample s
+               LEFT JOIN station st ON st.id = s.station_id
+               JOIN LATERAL (SELECT count(*) AS n FROM result r WHERE r.sample_id = s.id) nr ON nr.n > 0
+               GROUP BY 1""").fetchall():
+        x = row(r["year"])
+        x.update(samples=r["samples"], results=int(r["results"] or 0), geocoded=r["geocoded"],
+                 reconciled=r["reconciled"])
+    for b in conn.execute(
+            """SELECT b.source, b.filename, b.parse_status,
+                      (SELECT count(*) FROM sample s WHERE s.lab_batch_id = b.id) AS n,
+                      (SELECT min(extract(year FROM s.sample_date))::int FROM sample s
+                        WHERE s.lab_batch_id = b.id) AS yr,
+                      (SELECT array_agg(f.filename) FROM lab_batch_file f WHERE f.batch_id = b.id) AS files
+               FROM lab_batch b WHERE b.kind = 'ingested'""").fetchall():
+        files = b["files"] or []
+        if b["n"]:
+            status = "loaded"
+        elif b["parse_status"] in (None, "loaded"):   # not parsed since outcomes were recorded
+            status = "unchecked" if _results_sources(files) else "no_results_file"
+        else:
+            status = b["parse_status"]
+        x = row(b["yr"] or _year_hint(b["source"], b["filename"], *files))
+        x["folders"] += 1
+        x[status] += 1
+    ordered = sorted(rows.values(), key=lambda r: (r["year"] is None, -(r["year"] or 0)))
+    keys = [k for k in ordered[0] if k != "year"] if ordered else []
+    total = {"year": "All years", **{k: sum(r[k] for r in ordered) for k in keys}}
+    return {"years": ordered, "total": total}
 
 
 def ingestion_report(conn, *, kind=None, region=None, q=None, date_from=None, date_to=None) -> dict:
